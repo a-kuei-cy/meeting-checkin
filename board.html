@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>簽到看板</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script src="config.js"></script>
+<script src="app.js"></script>
+<style>
+  body{background:#eef6f1}
+  .board{display:grid;grid-template-columns:minmax(300px,420px) 1fr;gap:20px;max-width:1400px;margin:0 auto;padding:20px 16px}
+  .qrbox{background:#fff;border-radius:20px;padding:24px;text-align:center;border:1px solid var(--line)}
+  #qr{display:flex;justify-content:center;margin:12px 0}
+  #qr img,#qr canvas{width:100%!important;max-width:340px;height:auto!important}
+  .bigcode{font-size:64px;font-weight:800;letter-spacing:14px;color:var(--brand-d);line-height:1.1}
+  .title{font-size:30px;font-weight:800;margin:0}
+  .donut{width:150px;height:150px;border-radius:50%;display:flex;align-items:center;justify-content:center;flex:none}
+  .donut span{width:112px;height:112px;border-radius:50%;background:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:30px;font-weight:800}
+  .donut small{font-size:13px;color:var(--muted);font-weight:600}
+  .chips{display:flex;flex-wrap:wrap;gap:8px}
+  .chip{background:#fff;border:1px solid var(--line);border-radius:99px;padding:6px 8px 6px 14px;font-size:16px;display:flex;align-items:center;gap:8px}
+  .chip.ok{background:var(--brand-l);border-color:#bfe5d2;padding-right:14px}
+  .chip button{border:0;background:var(--warn);color:#fff;border-radius:99px;padding:3px 10px;font-size:13px;cursor:pointer;font-family:inherit}
+  .gpsbig{font-size:90px}
+  @media (max-width:800px){.board{grid-template-columns:1fr}.bigcode{font-size:48px}}
+</style>
+</head>
+<body>
+<div id="view"><div class="card center wrap"><div class="spinner"></div><p class="muted">載入看板…</p></div></div>
+<script>
+const { esc, api, toast, MODE_INFO } = App;
+let M = null, qrMade = '';
+
+(async function main() {
+  try {
+    await App.init();
+    const mid = App.param('m');
+    if (!mid) throw new Error('缺少會議參數');
+    await refresh(mid);
+    setInterval(() => refresh(mid), 10000);
+  } catch (e) {
+    document.getElementById('view').innerHTML = `<div class="wrap"><div class="card"><div class="msg err">${esc(e.message)}</div></div></div>`;
+  }
+})();
+
+async function refresh(mid) {
+  const r = await api('admin.status', { m: mid });
+  if (!r.ok) throw new Error(r.error);
+  const s = r.status, m = s.meeting, mi = MODE_INFO[m.mode] || MODE_INFO.GPS_QR;
+  M = m;
+  const showQr = m.mode !== 'GPS';
+  const showCode = m.mode !== 'GPS';
+  const pct = s.rate;
+  const left = document.getElementById('left');
+  if (!left) {
+    document.getElementById('view').innerHTML = `<div class="board">
+      <div class="qrbox" id="left"></div>
+      <div><div class="card" id="head"></div><div class="card" id="un"></div><div class="card" id="ok"></div></div></div>`;
+  }
+  // 左側：QR / 驗證碼
+  const key = m.mode + m.token + m.code;
+  if (qrMade !== key) {
+    qrMade = key;
+    document.getElementById('left').innerHTML = showQr ? `
+      <span class="badge">${mi.icon} ${esc(mi.name)}</span>
+      <h2 style="margin:12px 0 0">${App.USE_LINE ? '用 LINE 掃描簽到' : '用手機相機掃描簽到'}</h2>
+      <div id="qr"></div>
+      ${showCode ? `<div class="muted">4 碼驗證碼</div><div class="bigcode">${esc(m.code)}</div>` : ''}
+      <p class="muted small">${esc(mi.desc)}</p>` : `
+      <span class="badge blue">${mi.icon} ${esc(mi.name)}</span>
+      <div class="gpsbig">📍</div>
+      <h2>到場點連結即完成簽到</h2>
+      <p class="muted">本場免掃碼！請開啟群組中的簽到連結${s.lineEnabled ? '，<br>或在官方帳號聊天室「傳送位置資訊」' : ''}。</p>
+      <p class="muted small">有效範圍：會場半徑 ${esc(m.radius)} 公尺</p>`;
+    if (showQr) new QRCode(document.getElementById('qr'), { text: m.checkinUrl, width: 512, height: 512, correctLevel: QRCode.CorrectLevel.M });
+  }
+  document.getElementById('head').innerHTML = `<div class="row" style="gap:20px">
+    <div class="donut" style="background:conic-gradient(var(--brand) ${pct * 3.6}deg,#e3ebe7 0)"><span>${pct}%<small>出席率</small></span></div>
+    <div class="grow"><p class="title">${esc(m.name)}</p>
+      <div class="muted">${esc(m.date)} ${esc(m.start)}–${esc(m.end)}　${esc(m.place)}</div>
+      <div class="stat" style="margin-top:12px;max-width:420px">
+        <div><b>${s.total}</b><span>應到</span></div><div><b style="color:var(--brand)">${s.signedCount}</b><span>實到</span></div>
+        <div><b style="color:var(--bad)">${s.unsigned.length}</b><span>未到</span></div><div><b class="small" style="font-size:15px;line-height:2.2">${new Date().toTimeString().slice(0, 5)}</b><span>更新</span></div>
+      </div>
+      ${m.status !== '開放' ? '<div class="msg err">簽到已關閉</div>' : ''}
+      ${!m.hasLocation && m.mode !== 'QR' ? '<div class="msg err">⚠️ 尚未設定會場座標，請至後台「一鍵抓取座標」</div>' : ''}
+    </div></div>`;
+  document.getElementById('un').innerHTML = `<div class="row"><h3 class="grow" style="margin:0">⏳ 未簽到（${s.unsigned.length}）</h3>
+      ${s.unsigned.length && s.lineEnabled ? '<button class="btn sm warn" onclick="remind()">📣 一鍵催簽</button>' : ''}</div>
+    <div class="chips" style="margin-top:10px">${s.unsigned.map(u => `<span class="chip">${esc(u.name)}<button onclick="proxy(${u.key},'${esc(u.name)}')">代簽</button></span>`).join('') || '<span class="msg ok">全數到齊 🎉</span>'}</div>`;
+  document.getElementById('ok').innerHTML = `<h3>✅ 已簽到（${s.signedCount}）</h3>
+    <div class="chips">${s.signed.slice().reverse().map(x => `<span class="chip ok" title="${esc(x.method)}">${esc(x.name)} <small class="muted">${esc(x.time.slice(11, 16))}</small></span>`).join('') || '<span class="muted">尚無</span>'}</div>`;
+}
+
+async function proxy(key, name) {
+  if (!confirm(`確定替「${name}」代簽？`)) return;
+  const r = await api('admin.proxy', { m: M.id, key, note: '看板代簽' });
+  toast(r.ok ? `已替 ${name} 代簽` : r.error);
+  refresh(M.id);
+}
+async function remind() {
+  if (!confirm('以 LINE 推播提醒所有未簽到教師？')) return;
+  const r = await api('admin.remind', { m: M.id });
+  toast(r.ok ? `已推播 ${r.sent} 人` : r.error, 4000);
+}
+</script>
+</body>
+</html>
