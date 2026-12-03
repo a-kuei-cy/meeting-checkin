@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>會議簽到</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+<script src="config.js"></script>
+<script src="app.js"></script>
+</head>
+<body>
+<header class="top"><div class="wrap"><h1 id="schoolName">會議簽到</h1><p id="subTitle">點連結即簽・GPS 自動定位</p></div></header>
+<main class="wrap" id="view"><div class="card center"><div class="spinner"></div><p class="muted">載入中…</p></div></main>
+
+<script>
+const { esc, api, getGps, scanQr, toast, MODE_INFO } = App;
+if (!App.USE_LINE) document.getElementById('subTitle').textContent = '點連結即簽・GPS 自動定位・免 LINE';
+const $view = document.getElementById('view');
+const S = { me: null, meeting: null, token: '', code: '', gps: null };
+
+function render(html) { $view.innerHTML = html; }
+function loading(text) { render(`<div class="card center"><div class="spinner"></div><p class="muted">${esc(text)}</p></div>`); }
+function fatal(msg) { render(`<div class="card"><div class="msg err">${esc(msg)}</div><button class="btn block ghost" onclick="location.reload()">重新整理</button></div>`); }
+
+(async function main() {
+  try {
+    document.getElementById('schoolName').textContent = (window.CONFIG && CONFIG.SCHOOL_NAME) || '會議簽到';
+    await App.init();
+    S.token = App.param('t');
+    const mid = App.param('m');
+    loading('確認身分中…');
+    const me = await api('me');
+    if (!me.ok) return fatal(me.error);
+    S.me = me;
+    if (!me.bound) return showBind(mid);
+    await pickMeeting(mid);
+  } catch (e) { fatal(e.message); }
+})();
+
+// ---------- 首次綁定 ----------
+function showBind(mid) {
+  render(`
+  <div class="card">
+    <h2>👋 首次使用：身分綁定</h2>
+    <p class="muted">只需一次，約 30 秒。之後開會點連結即可 0 秒簽到。${App.USE_LINE ? '' : '<br>（系統會記住這支手機的瀏覽器，換手機或換瀏覽器時再輸入一次即可）'}</p>
+    <label for="bName">真實姓名</label>
+    <input id="bName" autocomplete="name" placeholder="例：王小明">
+    <label for="bCode">識別碼末 3 碼</label>
+    <input id="bCode" maxlength="3" inputmode="text" placeholder="例：234" style="letter-spacing:6px">
+    <p class="muted small">識別碼為學校提供的教職員編號（如有疑問請洽管理員）。</p>
+    <div id="bMsg"></div>
+    <button class="btn block" id="bBtn">${App.USE_LINE ? '綁定 LINE 帳號' : '確認身分'}</button>
+  </div>`);
+  document.getElementById('bBtn').onclick = async () => {
+    const btn = document.getElementById('bBtn');
+    btn.disabled = true; btn.textContent = '綁定中…';
+    try {
+      const r = await api('bind', { name: document.getElementById('bName').value, code3: document.getElementById('bCode').value });
+      if (!r.ok) { document.getElementById('bMsg').innerHTML = `<div class="msg err">${esc(r.error)}</div>`; btn.disabled = false; btn.textContent = App.USE_LINE ? '綁定 LINE 帳號' : '確認身分'; return; }
+      S.me.bound = true; S.me.teacher = r.teacher;
+      toast('綁定成功！' + r.teacher.name + ' 老師您好');
+      await pickMeeting(mid);
+    } catch (e) { document.getElementById('bMsg').innerHTML = `<div class="msg err">${esc(e.message)}</div>`; btn.disabled = false; btn.textContent = App.USE_LINE ? '綁定 LINE 帳號' : '確認身分'; }
+  };
+}
+
+// ---------- 選擇會議 ----------
+async function pickMeeting(mid) {
+  if (mid) return openMeeting(mid);
+  loading('尋找進行中的會議…');
+  const r = await api('active');
+  if (!r.ok) return fatal(r.error);
+  const list = r.meetings;
+  if (!list.length) {
+    return render(`<div class="card center"><div style="font-size:44px">🗓️</div><h2>目前沒有開放簽到的會議</h2>
+      <p class="muted">${esc(S.me.teacher.name)} 老師您好，您的${App.USE_LINE ? ' LINE' : '身分'}已完成綁定。<br>會議開始前約 30 分鐘開放簽到。</p>
+      ${App.USE_LINE ? '' : '<p class="small"><a href="#" onclick="App.forget();location.reload();return false">不是本人？切換身分</a></p>'}
+      ${S.me.isAdmin ? '<a class="btn block ghost" href="admin.html">前往主辦人後台</a>' : ''}</div>`);
+  }
+  if (list.length === 1 && !list[0].signed) return openMeeting(list[0].id);
+  render(`<div class="card"><h2>請選擇要簽到的會議</h2>${list.map(m => `
+    <div class="list-item"><div class="grow"><b>${esc(m.name)}</b><div class="muted small">${esc(m.start)}–${esc(m.end)}　${esc(m.place)}</div></div>
+    ${m.signed ? '<span class="badge">已簽到</span>' : `<button class="btn sm" onclick="openMeeting('${esc(m.id)}')">簽到</button>`}</div>`).join('')}</div>`);
+}
+
+async function openMeeting(mid) {
+  loading('讀取會議資訊…');
+  const r = await api('meeting', { m: mid });
+  if (!r.ok) return fatal(r.error);
+  S.meeting = r.meeting;
+  if (r.meeting.myRecord) return showDone(r.meeting.myRecord, true);
+  if (r.meeting.status !== '開放') return fatal('此會議已關閉簽到，如需補簽請洽主辦人。');
+  startFlow();
+}
+
+function meetingHeader() {
+  const m = S.meeting, mi = MODE_INFO[m.mode] || MODE_INFO.GPS_QR;
+  return `<div class="card"><div class="row"><span class="badge">${mi.icon} ${esc(mi.name)}</span></div>
+    <h2 style="margin-top:8px">${esc(m.name)}</h2>
+    <div class="muted">${esc(m.date)}　${esc(m.start)}–${esc(m.end)}${m.place ? '　📍' + esc(m.place) : ''}</div></div>`;
+}
+
+// ---------- 簽到流程（依模式） ----------
+function startFlow() {
+  const mode = S.meeting.mode;
+  if (mode === 'GPS_QR' || mode === 'GPS') return gpsStep();
+  if (mode === 'QR_GPS') return S.token ? gpsStep() : qrStep();
+  if (mode === 'QR') return S.token ? codeStep() : qrStep();
+}
+
+async function gpsStep() {
+  render(meetingHeader() + `<div class="card center"><div class="pulse">📍</div><h3>正在自動定位…</h3>
+    <p class="muted" id="gpsInfo">請稍候數秒，並允許 LINE 使用位置資訊</p></div>`);
+  let gps = null, gpsErr = '';
+  try {
+    gps = await getGps({ maxMs: 10000, goodAcc: 30, onUpdate: p => {
+      const el = document.getElementById('gpsInfo'); if (el) el.textContent = `目前精準度 ±${p.acc} 公尺…`;
+    } });
+  } catch (e) { gpsErr = e.message; }
+  S.gps = gps;
+  if (!gps && S.meeting.mode !== 'GPS_QR') return showFallback(gpsErr);
+  if (!gps && S.meeting.mode === 'GPS_QR' && !S.token) return showFallback(gpsErr);
+  submit();
+}
+
+async function submit(extra) {
+  loading('簽到中…');
+  const body = Object.assign({ m: S.meeting.id, token: S.token, code: S.code }, S.gps || {}, extra || {});
+  try {
+    const r = await api('checkin', body);
+    if (r.ok) return showDone(r.record, r.already);
+    if (r.code === 'UNBOUND') return showBind(S.meeting.id);
+    if (r.need === 'qr') { S.token = ''; return qrStep(r.error); }
+    if (r.need === 'code') { S.code = ''; return codeStep(r.error); }
+    return showFallback(r.error);
+  } catch (e) { showFallback(e.message); }
+}
+
+/** 定位失敗或超出範圍時的備援畫面 */
+function showFallback(err) {
+  const mode = S.meeting.mode;
+  let html = meetingHeader() + `<div class="card"><div class="msg err">${esc(err || '簽到未完成')}</div><div class="stack">`;
+  html += `<button class="btn block" onclick="gpsStep()">📍 重新定位</button>`;
+  if (mode === 'GPS_QR') {
+    html += `<button class="btn block blue" onclick="doScan()">📷 改掃現場 QR Code</button>
+      <button class="btn block ghost" onclick="codeStep()">🔢 輸入 4 碼驗證碼</button>`;
+  }
+  if (mode === 'GPS' && App.USE_LINE) {
+    html += `<div class="msg info">💡 也可以回到 LINE 聊天室，按左下角「＋」→「位置資訊」→ 傳送目前位置完成簽到。</div>`;
+    if (liff.isInClient()) html += `<button class="btn block ghost" onclick="liff.closeWindow()">回到 LINE 聊天室</button>`;
+  }
+  if (mode === 'QR_GPS') html += `<p class="muted small">雙重驗證需同時位於會場範圍內。請確認手機已開啟定位，並靠近窗邊再試。</p>`;
+  html += `</div></div>`;
+  render(html);
+}
+
+function qrStep(err) {
+  const isQR = S.meeting.mode === 'QR';
+  render(meetingHeader() + `<div class="card">
+    ${err ? `<div class="msg err">${esc(err)}</div>` : ''}
+    <h3>步驟 1：掃描現場 QR Code</h3>
+    <p class="muted">請掃描投影幕上的簽到條碼${isQR ? '' : '，或輸入現場的 4 碼驗證碼'}。</p>
+    <div class="stack"><button class="btn block blue" onclick="doScan()">📷 開啟掃描器</button>
+    ${isQR ? '' : `<button class="btn block ghost" onclick="codeStep()">🔢 改輸入 4 碼驗證碼</button>`}</div>
+    ${S.meeting.mode === 'QR_GPS' ? '<p class="muted small">驗證後將同步比對 GPS 位置，防止遠端代簽。</p>' : ''}
+  </div>`);
+}
+
+async function doScan() {
+  try {
+    const r = await scanQr();
+    if (r.m && r.m !== S.meeting.id) { toast('這是其他會議的條碼'); return; }
+    S.token = r.token;
+    if (S.meeting.mode === 'QR') return codeStep();
+    if (S.meeting.mode === 'QR_GPS') return gpsStep();
+    submit();
+  } catch (e) { toast(e.message, 3500); }
+}
+
+function codeStep(err) {
+  const mode = S.meeting.mode;
+  render(meetingHeader() + `<div class="card">
+    ${err ? `<div class="msg err">${esc(err)}</div>` : ''}
+    <h3>${mode === 'QR' ? '步驟 2：' : ''}輸入 4 碼驗證碼</h3>
+    <p class="muted">請輸入投影幕或主辦人公布的 4 位數驗證碼。</p>
+    <input id="code" class="code-input" maxlength="4" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code">
+    <div style="height:12px"></div>
+    <button class="btn block" id="codeBtn">送出簽到</button>
+    ${mode === 'GPS_QR' ? '<button class="btn block ghost" style="margin-top:10px" onclick="gpsStep()">返回 GPS 定位</button>' : ''}
+  </div>`);
+  const inp = document.getElementById('code');
+  inp.focus();
+  const go = () => {
+    const v = inp.value.replace(/\D/g, '');
+    if (v.length !== 4) return toast('請輸入 4 位數字');
+    S.code = v;
+    if (mode === 'QR_GPS' && !S.gps) return gpsStep();
+    submit();
+  };
+  inp.addEventListener('input', () => { if (inp.value.replace(/\D/g, '').length === 4) go(); });
+  document.getElementById('codeBtn').onclick = go;
+}
+
+function showDone(rec, already) {
+  const m = S.meeting;
+  render(`<div class="card center">
+    <div class="big-check">✓</div>
+    <h2>${already ? '您已完成簽到' : '簽到成功！'}</h2>
+    <p class="muted">${esc(S.me.teacher ? S.me.teacher.name : rec.name)} 老師　${esc(m ? m.name : '')}</p>
+    <div class="divider"></div>
+    <dl class="kv" style="text-align:left;max-width:300px;margin:0 auto">
+      <dt>簽到時間</dt><dd>${esc(rec.time)}</dd>
+      <dt>簽到方式</dt><dd>${esc(rec.method)}</dd>
+      ${rec.distance != null ? `<dt>距離會場</dt><dd>${esc(rec.distance)} 公尺</dd>` : ''}
+    </dl>
+    ${liff.isInClient() ? '<div style="height:16px"></div><button class="btn block ghost" onclick="liff.closeWindow()">關閉</button>' : ''}
+  </div>`);
+}
+</script>
+</body>
+</html>
