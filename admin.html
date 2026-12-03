@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>主辦人後台</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+<script src="config.js"></script>
+<script src="app.js"></script>
+</head>
+<body>
+<header class="top"><div class="wrap"><h1>🛠 主辦人後台</h1><p id="who">會前建會・抓座標・會中催簽代簽・會後報表</p></div></header>
+<main class="wrap" id="view"><div class="card center"><div class="spinner"></div><p class="muted">載入中…</p></div></main>
+
+<script>
+const { esc, api, getGps, toast, MODE_INFO } = App;
+const $view = document.getElementById('view');
+let meetings = [], current = null, statusTimer = null;
+
+function render(html) { $view.innerHTML = html; window.scrollTo(0, 0); }
+function fatal(msg) { render(`<div class="card"><div class="msg err">${esc(msg)}</div><button class="btn block ghost" onclick="location.reload()">重新整理</button></div>`); }
+function today() { const d = new Date(); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 10); }
+function tabs(on) {
+  return `<div class="tabs"><button class="${on === 'list' ? 'on' : ''}" onclick="showList()">📋 會議列表</button>
+  <button class="${on === 'new' ? 'on' : ''}" onclick="showForm()">➕ 建立會議</button></div>`;
+}
+
+(async function main() {
+  try {
+    await App.init();
+    const me = await api('me');
+    if (!me.ok) return fatal(me.error);
+    if (!me.bound) return render(`<div class="card"><div class="msg info">請先在簽到頁完成身分綁定，再回到後台。</div><a class="btn block" href="index.html">前往簽到頁綁定</a></div>`);
+    if (!me.isAdmin) return fatal('此頁面僅限主辦人／管理員使用。請管理員在試算表「教師名冊」將您的「管理員」欄填入 Y。');
+    document.getElementById('who').textContent = me.teacher.name + '，您好';
+    const mid = App.param('m');
+    await loadList();
+    if (mid) showDetail(mid); else showList();
+  } catch (e) { fatal(e.message); }
+})();
+
+let lineEnabled = true;
+async function loadList() {
+  const r = await api('admin.list');
+  if (!r.ok) throw new Error(r.error);
+  meetings = r.meetings;
+  lineEnabled = r.lineEnabled !== false;
+}
+
+// ---------- 列表 ----------
+function showList() {
+  stopPoll();
+  const t = today();
+  render(tabs('list') + `<div class="card">${meetings.length ? meetings.map(m => {
+    const mi = MODE_INFO[m.mode] || MODE_INFO.GPS_QR;
+    return `<div class="list-item" onclick="showDetail('${esc(m.id)}')" style="cursor:pointer">
+      <div style="font-size:26px">${mi.icon}</div>
+      <div class="grow"><b>${esc(m.name)}</b>
+      <div class="muted small">${esc(m.date)} ${esc(m.start)}–${esc(m.end)}　${esc(mi.name)}</div></div>
+      ${m.status !== '開放' ? '<span class="badge gray">已關閉</span>' : m.date === t ? '<span class="badge">今天</span>' : ''}
+      ${m.hasLocation ? '' : '<span class="badge warn">未設座標</span>'}
+    </div>`; }).join('') : '<p class="muted center">尚無會議，點上方「建立會議」開始。</p>'}</div>`);
+}
+
+// ---------- 建立 / 編輯 ----------
+function showForm(m) {
+  stopPoll();
+  const e = m || { name: '', date: today(), start: '15:30', end: '17:00', place: '', mode: 'GPS_QR', radius: 100, target: '' };
+  render((m ? '' : tabs('new')) + `<div class="card">
+    <h2>${m ? '編輯會議' : '建立會議'}</h2>
+    <label>會議名稱</label><input id="fName" value="${esc(e.name)}" placeholder="例：12 月份校務會議">
+    <div class="grid2">
+      <div><label>日期</label><input id="fDate" type="date" value="${esc(e.date)}"></div>
+      <div><label>地點</label><input id="fPlace" value="${esc(e.place)}" placeholder="例：視聽教室"></div>
+      <div><label>開始時間</label><input id="fStart" type="time" value="${esc(e.start)}"></div>
+      <div><label>結束時間</label><input id="fEnd" type="time" value="${esc(e.end)}"></div>
+    </div>
+    <label>簽到模式（四選一）</label>
+    <div class="mode-pick">${Object.keys(MODE_INFO).map(k => { const mi = MODE_INFO[k]; return `
+      <label><input type="radio" name="fMode" value="${k}" ${e.mode === k ? 'checked' : ''}>
+      <span><b>${mi.icon} ${esc(mi.name)} <span class="badge ${k === 'QR_GPS' ? 'warn' : k === 'GPS_QR' ? '' : 'blue'}">${esc(mi.tag)}</span></b>
+      <span class="muted small">${esc(mi.desc)}</span></span></label>`; }).join('')}</div>
+    <div class="grid2">
+      <div><label>GPS 有效半徑（公尺）</label><input id="fRadius" type="number" min="10" max="5000" value="${esc(e.radius)}"></div>
+      <div><label>對象處室（空白＝全體）</label><input id="fTarget" value="${esc(e.target)}" placeholder="例：教務處,學務處"></div>
+    </div>
+    <p class="muted small">室內 GPS 誤差較大，建議半徑 80～150 公尺。</p>
+    ${m ? '' : `<label style="font-weight:400;display:flex;gap:8px;align-items:center"><input type="checkbox" id="fGrab" style="width:auto"> 我現在人在會場，建立時順便抓取座標</label>`}
+    <div id="fMsg"></div>
+    <div class="row" style="margin-top:12px">
+      ${m ? `<button class="btn ghost grow" onclick="showDetail('${esc(m.id)}')">取消</button>` : ''}
+      <button class="btn grow" id="fSave">${m ? '儲存變更' : '建立會議'}</button>
+    </div>
+  </div>`);
+  document.getElementById('fSave').onclick = async () => {
+    const btn = document.getElementById('fSave');
+    const data = {
+      id: m ? m.id : '', name: val('fName'), date: val('fDate'), start: val('fStart'), end: val('fEnd'), place: val('fPlace'),
+      mode: (document.querySelector('input[name=fMode]:checked') || {}).value, radius: val('fRadius'), target: val('fTarget')
+    };
+    btn.disabled = true;
+    try {
+      const grab = document.getElementById('fGrab');
+      if (grab && grab.checked) {
+        btn.textContent = '定位中…';
+        const g = await getGps({ maxMs: 12000, goodAcc: 15 });
+        data.lat = g.lat; data.lng = g.lng;
+      }
+      btn.textContent = '儲存中…';
+      const r = await api('admin.save', { meeting: data });
+      if (!r.ok) throw new Error(r.error);
+      toast(m ? '已儲存' : '會議已建立');
+      await loadList();
+      showDetail(r.meeting.id);
+    } catch (err) {
+      document.getElementById('fMsg').innerHTML = `<div class="msg err">${esc(err.message)}</div>`;
+      btn.disabled = false; btn.textContent = m ? '儲存變更' : '建立會議';
+    }
+  };
+}
+function val(id) { return document.getElementById(id).value.trim(); }
+
+// ---------- 會議詳情 ----------
+async function showDetail(id) {
+  stopPoll();
+  current = meetings.find(x => x.id === id);
+  if (!current) return showList();
+  const m = current, mi = MODE_INFO[m.mode] || MODE_INFO.GPS_QR;
+  const boardUrl = App.pageUrl('board.html', 'm=' + encodeURIComponent(m.id));
+  const plainUrl = m.plainUrl || App.pageUrl('', 'm=' + encodeURIComponent(m.id));
+  render(`
+  <button class="btn sm ghost" style="margin-top:14px" onclick="showList()">← 返回列表</button>
+  <div class="card">
+    <div class="row"><span class="badge">${mi.icon} ${esc(mi.name)}</span>
+      ${m.status === '開放' ? '<span class="badge blue">簽到開放中</span>' : '<span class="badge gray">已關閉</span>'}</div>
+    <h2 style="margin-top:8px">${esc(m.name)}</h2>
+    <dl class="kv">
+      <dt>時間</dt><dd>${esc(m.date)} ${esc(m.start)}–${esc(m.end)}</dd>
+      <dt>地點</dt><dd>${esc(m.place || '—')}</dd>
+      <dt>對象</dt><dd>${esc(m.target || '全體教師')}</dd>
+      <dt>驗證碼</dt><dd><b style="font-size:20px;letter-spacing:3px">${esc(m.code)}</b></dd>
+    </dl>
+    <div class="row" style="margin-top:12px">
+      <button class="btn sm ghost" onclick="showForm(current)">✏️ 編輯</button>
+      <button class="btn sm ghost" onclick="regen()">🔁 重產驗證碼/條碼</button>
+      <button class="btn sm ${m.status === '開放' ? 'bad' : ''}" onclick="setStatus('${m.status === '開放' ? '關閉' : '開放'}')">${m.status === '開放' ? '⏹ 關閉簽到' : '▶️ 重新開放'}</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>📍 會場座標</h3>
+    <p class="muted small" id="locInfo">${m.hasLocation ? `已設定：${m.lat.toFixed(6)}, ${m.lng.toFixed(6)}（半徑 ${m.radius} 公尺）　<a href="https://www.google.com/maps?q=${m.lat},${m.lng}" target="_blank">地圖查看</a>` : '⚠️ 尚未設定。GPS 相關模式需要座標才能簽到。'}</p>
+    <button class="btn block" id="grabBtn" onclick="grab()">📍 一鍵抓取目前位置座標</button>
+    <p class="muted small">請站在會場中央按下，系統會連續定位取最精準的一筆並寫入試算表。</p>
+  </div>
+
+  <div class="card">
+    <h3>📢 簽到連結與條碼</h3>
+    <div class="stack">
+      <a class="btn block blue" href="${boardUrl}" target="_blank">🖥 開啟投影看板（大型 QR＋即時名單）</a>
+      <button class="btn block ghost" onclick="copyText('${esc(plainUrl)}')">🔗 複製簽到連結（貼到 LINE 群組或公告）</button>
+      ${liff.isApiAvailable && liff.isApiAvailable('shareTargetPicker') ? `<button class="btn block ghost" onclick="share()">💬 分享簽到連結給好友／群組</button>` : ''}
+    </div>
+    <p class="muted small">純 GPS 模式免投影，直接分享連結即可；QR 模式請投影看板。</p>
+  </div>
+
+  <div class="card">
+    <div class="row"><h3 class="grow" style="margin:0">👥 即時簽到狀況</h3><button class="btn sm ghost" onclick="loadStatus()">重新整理</button></div>
+    <div id="statusBox"><div class="spinner"></div></div>
+  </div>
+
+  <div class="card">
+    <h3>📊 會後報表</h3>
+    <div class="stack">
+      <button class="btn block" onclick="exportSheet()">📄 寫入試算表報表</button>
+      <button class="btn block ghost" onclick="downloadCsv()">⬇️ 下載 CSV（Excel 可開）</button>
+    </div>
+    <p class="muted small">報表包含出席率、簽到時間、簽到方式、距離（公尺）與 GPS 座標。</p>
+  </div>`);
+  loadStatus();
+  statusTimer = setInterval(loadStatus, 20000);
+}
+function stopPoll() { if (statusTimer) clearInterval(statusTimer); statusTimer = null; }
+
+let lastStatus = null;
+async function loadStatus() {
+  if (!current) return;
+  const box = document.getElementById('statusBox');
+  if (!box) return stopPoll();
+  try {
+    const r = await api('admin.status', { m: current.id });
+    if (!r.ok) throw new Error(r.error);
+    lastStatus = r.status;
+    const s = r.status;
+    box.innerHTML = `
+    <div class="stat" style="margin:10px 0">
+      <div><b>${s.total}</b><span>應到</span></div><div><b style="color:var(--brand)">${s.signedCount}</b><span>實到</span></div>
+      <div><b style="color:var(--bad)">${s.unsigned.length}</b><span>未到</span></div><div><b>${s.rate}%</b><span>出席率</span></div>
+    </div>
+    <div class="row"><b class="grow">未簽到（${s.unsigned.length}）</b>
+      ${s.unsigned.length && lineEnabled ? `<button class="btn sm warn" onclick="remind()">📣 一鍵催簽</button>` : ''}</div>
+    ${s.unsigned.length ? `<table><tbody>${s.unsigned.map(u => `<tr><td>${esc(u.name)}${u.bound ? '' : ' <span class="badge gray">未綁定</span>'}</td><td class="muted">${esc(u.dept)}</td>
+      <td style="text-align:right"><button class="btn sm ghost" onclick="proxy(${u.key},'${esc(u.name)}')">代簽</button></td></tr>`).join('')}</tbody></table>` : '<p class="msg ok">全數到齊 🎉</p>'}
+    <div class="divider"></div>
+    <b>已簽到（${s.signedCount}）</b>
+    <div class="table-scroll"><table><thead><tr><th>姓名</th><th>時間</th><th>方式</th><th>距離</th></tr></thead><tbody>
+    ${s.signed.map(x => `<tr><td>${esc(x.name)}${x.sameDevice ? ' <span class="badge bad" title="與他人使用同一裝置簽到">⚠️同裝置</span>' : ''}</td><td>${esc(x.time.slice(11, 16))}</td><td>${esc(x.method)}</td><td>${x.distance == null ? '—' : esc(x.distance) + 'm'}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">尚無</td></tr>'}
+    </tbody></table></div>`;
+  } catch (e) { box.innerHTML = `<div class="msg err">${esc(e.message)}</div>`; }
+}
+
+async function refreshCurrent(meeting) {
+  const i = meetings.findIndex(x => x.id === meeting.id);
+  if (i >= 0) meetings[i] = meeting; else meetings.unshift(meeting);
+  showDetail(meeting.id);
+}
+
+async function grab() {
+  const btn = document.getElementById('grabBtn');
+  const info = document.getElementById('locInfo');
+  btn.disabled = true; btn.textContent = '定位中，請保持不動…';
+  try {
+    const g = await getGps({ maxMs: 15000, goodAcc: 10, onUpdate: p => { info.textContent = `定位中…目前精準度 ±${p.acc} 公尺`; } });
+    if (g.acc > 100 && !confirm(`目前精準度僅 ±${g.acc} 公尺，仍要寫入嗎？（建議到窗邊再抓一次）`)) throw new Error('已取消');
+    const r = await api('admin.setLocation', { m: current.id, lat: g.lat, lng: g.lng });
+    if (!r.ok) throw new Error(r.error);
+    toast(`座標已寫入（精準度 ±${g.acc} 公尺）`);
+    refreshCurrent(r.meeting);
+  } catch (e) { toast(e.message, 3500); btn.disabled = false; btn.textContent = '📍 一鍵抓取目前位置座標'; }
+}
+
+async function regen() {
+  if (!confirm('重新產生後，舊的 QR Code 與驗證碼將失效。確定嗎？')) return;
+  const r = await api('admin.regen', { m: current.id });
+  if (!r.ok) return toast(r.error);
+  toast('已重新產生'); refreshCurrent(r.meeting);
+}
+
+async function setStatus(s) {
+  const r = await api('admin.setStatus', { m: current.id, status: s });
+  if (!r.ok) return toast(r.error);
+  toast(s === '關閉' ? '已關閉簽到' : '已重新開放'); refreshCurrent(r.meeting);
+}
+
+async function proxy(key, name) {
+  const note = prompt(`替「${name}」代簽，可輸入備註（如：公假、遲到補簽）`, '');
+  if (note === null) return;
+  const r = await api('admin.proxy', { m: current.id, key, note });
+  toast(r.ok ? (r.already ? '已簽到過' : `已替 ${name} 代簽`) : r.error);
+  loadStatus();
+}
+
+async function remind() {
+  if (!confirm('將以 LINE 推播提醒所有「未簽到且已綁定」的教師，確定嗎？')) return;
+  const r = await api('admin.remind', { m: current.id });
+  toast(r.ok ? `已推播 ${r.sent} 人${r.notBound ? `（${r.notBound} 人未綁定）` : ''}` : r.error, 4000);
+}
+
+async function exportSheet() {
+  toast('產生中…');
+  const r = await api('admin.export', { m: current.id });
+  if (!r.ok) return toast(r.error);
+  toast('已寫入工作表「' + r.sheet + '」', 4000);
+  if (confirm('報表已產生，要開啟試算表嗎？')) liff.openWindow({ url: r.url, external: true });
+}
+
+async function downloadCsv() {
+  const s = lastStatus || (await api('admin.status', { m: current.id })).status;
+  const m = s.meeting;
+  const lines = [
+    ['會議名稱', m.name], ['日期時間', `${m.date} ${m.start}-${m.end}`], ['簽到模式', m.modeName],
+    ['應到/實到', `${s.total}/${s.signedCount}`], ['出席率', s.rate + '%'], [],
+    ['姓名', '處室', '狀態', '簽到時間', '簽到方式', '距離(公尺)', '緯度', '經度', '備註']
+  ];
+  s.signed.forEach(x => lines.push([x.name, x.dept, '已簽到', x.time, x.method, x.distance ?? '', x.lat, x.lng, [x.note, x.sameDevice ? '與他人同裝置簽到' : ''].filter(Boolean).join('；')]));
+  s.unsigned.forEach(x => lines.push([x.name, x.dept, '未簽到', '', '', '', '', '', x.bound ? '' : '未綁定']));
+  const csv = '﻿' + lines.map(r => r.map(c => `"${String(c ?? '').replace(/"/g, '""')}"`).join(',')).join('\r\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = `簽到報表_${m.date}_${m.name}.csv`;
+  document.body.appendChild(a); a.click(); a.remove();
+  if (liff.isInClient()) toast('若 LINE 內無法下載，請改用「寫入試算表報表」', 4000);
+}
+
+function copyText(t) {
+  (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).then(() => toast('已複製'), () => prompt('請複製以下連結', t));
+}
+
+async function share() {
+  const m = current;
+  const url = m.plainUrl || App.pageUrl('', 'm=' + encodeURIComponent(m.id));
+  try {
+    await liff.shareTargetPicker([{ type: 'text', text: `📋「${m.name}」簽到\n${m.date} ${m.start} ${m.place}\n到場後點連結即可簽到：\n${url}` }]);
+  } catch (e) { toast('分享失敗：' + e.message); }
+}
+</script>
+</body>
+</html>
